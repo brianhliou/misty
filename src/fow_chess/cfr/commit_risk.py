@@ -14,6 +14,8 @@ guards commit the same move. Unset, 0 or 1: the single-core path, as before.
 from __future__ import annotations
 
 import os
+import sys
+import time
 
 import chess
 
@@ -73,6 +75,25 @@ def _move_counts_from_fens(fens, moves, perspective, cp, net_floor, king_only):
 
 
 _POOL = None  # (executor, workers), made on first use
+_POOL_OFF = False  # a pool failed: this process stays on one core
+_POOL_TIMEOUT_S = 10.0  # for one batch; over it, a worker is taken as stuck
+
+
+def _exit_with_engine():
+    """Worker initializer: exit as soon as the engine process dies.
+
+    A killed engine (SIGKILL, out of memory) runs no exit hooks. Its idle workers
+    then wait on the task queue for ever, and they hold the engine's stdout and
+    stderr open, so the server that started the engine does not see it die.
+    """
+    import multiprocessing as mp
+    import threading
+
+    def wait():
+        mp.parent_process().join()
+        os._exit(0)
+
+    threading.Thread(target=wait, daemon=True).start()
 
 
 def _pool():
@@ -80,7 +101,7 @@ def _pool():
         n = int(os.environ.get("FOW_GUARD_WORKERS") or 0)
     except ValueError:
         n = 0
-    if n < 2:
+    if n < 2 or _POOL_OFF:
         return None, 0
     global _POOL
     if _POOL is None or _POOL[1] != n:
@@ -89,32 +110,64 @@ def _pool():
 
         if _POOL is not None:
             _POOL[0].shutdown(wait=False)
+            _POOL = None
         # Not "fork": the engine process has Rust threads and a Stockfish child.
         method = "forkserver" if "forkserver" in mp.get_all_start_methods() else "spawn"
-        _POOL = (ProcessPoolExecutor(n, mp_context=mp.get_context(method)), n)
+        _POOL = (ProcessPoolExecutor(n, mp_context=mp.get_context(method),
+                                     initializer=_exit_with_engine), n)
     return _POOL
+
+
+def _pool_failed(error):
+    """Stop the pool for the life of this process, and say so once on stderr."""
+    global _POOL, _POOL_OFF
+    pool, _POOL, _POOL_OFF = _POOL, None, True
+    print(f"[commit-risk] guard workers failed, now on one core: {error!r}",
+          file=sys.stderr, flush=True)
+    if pool is None:
+        return
+    # shutdown() does not stop a stuck worker, and Python waits for it at exit.
+    workers = list((getattr(pool[0], "_processes", None) or {}).values())
+    pool[0].shutdown(wait=False, cancel_futures=True)
+    for w in workers:
+        w.kill()
+
+
+def _split_counts(fens, moves, perspective, cp, net_floor, king_only):
+    """The counts from the pool, or None when the pool is not in use."""
+    pool, n = _pool()
+    n = min(n, len(fens))
+    if pool is None or n < 2:
+        return None
+    size = -(-len(fens) // n)
+    deadline = time.monotonic() + _POOL_TIMEOUT_S
+    futures = [
+        pool.submit(_move_counts_from_fens, fens[i:i + size], moves,
+                    perspective, cp, net_floor, king_only)
+        for i in range(0, len(fens), size)
+    ]
+    parts = [f.result(timeout=max(0.0, deadline - time.monotonic())) for f in futures]
+    return [tuple(map(sum, zip(*per_chunk, strict=True)))
+            for per_chunk in zip(*parts, strict=True)]
 
 
 def counts(fens, worlds, moves, perspective, cp, *, net_floor=0.0, king_only=False):
     """``move_counts(worlds, ...)``; split over FOW_GUARD_WORKERS processes when set.
 
-    ``worlds[i]`` is ``chess.Board(fens[i])``. If the pool fails, the counts are
-    made on this core, so a guard never drops for a pool error.
+    ``worlds[i]`` is ``chess.Board(fens[i])``. If the pool fails in any way (it
+    cannot start, a worker dies or is stuck), the counts are made on this core, so
+    a guard never drops for a pool error.
     """
-    global _POOL
-    pool, n = _pool()
-    n = min(n, len(fens))
-    if pool is not None and n >= 2 and moves:
-        size = -(-len(fens) // n)
+    error = None
+    if moves:
         try:
-            futures = [
-                pool.submit(_move_counts_from_fens, fens[i:i + size], moves,
-                            perspective, cp, net_floor, king_only)
-                for i in range(0, len(fens), size)
-            ]
-            parts = [f.result() for f in futures]
-            return [tuple(map(sum, zip(*per_chunk))) for per_chunk in zip(*parts)]
-        except Exception:
-            pool.shutdown(wait=False, cancel_futures=True)
-            _POOL = None
-    return move_counts(worlds, moves, perspective, cp, net_floor=net_floor, king_only=king_only)
+            split = _split_counts(fens, moves, perspective, cp, net_floor, king_only)
+            if split is not None:
+                return split
+        except Exception as e:
+            error = e
+    # If this raises too, the input is bad, not the pool: the pool stays.
+    out = move_counts(worlds, moves, perspective, cp, net_floor=net_floor, king_only=king_only)
+    if error is not None:
+        _pool_failed(error)
+    return out

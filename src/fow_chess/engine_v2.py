@@ -735,7 +735,7 @@ class EngineV2:
                 if not todo:
                     return
                 for m, (kf, mf, _em, used) in zip(todo, commit_risk.counts(
-                        fens, worlds, todo, self.perspective, cp, king_only=king_only)):
+                        fens, worlds, todo, self.perspective, cp, king_only=king_only), strict=True):
                     _risk_cache[m.uci()] = (1.0, True) if used == 0 else (
                         kf / used, (not king_only) and (mf / used) >= mfrac)
 
@@ -869,7 +869,7 @@ class EngineV2:
                 if not todo:
                     return
                 for m, (kf, mf, em, used) in zip(todo, commit_risk.counts(
-                        fens, worlds, todo, self.perspective, cp, net_floor=net_floor)):
+                        fens, worlds, todo, self.perspective, cp, net_floor=net_floor), strict=True):
                     cache[m.uci()] = ((kf / used, mf / used, em / used) if used
                                       else (1.0, 1.0, 1.0e4))
 
