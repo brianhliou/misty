@@ -720,13 +720,24 @@ class EngineV2:
             n = min(self.enumerator.size, nmax)
             if n == 0:
                 return move
-            from .cfr.gt_cfr import _max_opponent_material_gain as _mmg, _SEE_VAL
-            from .cfr.leaf_eval import king_capture_imminent
+            from .cfr import commit_risk
             import chess as _c
             fens = self.enumerator.sample_root_fens(n=n, rng=random.Random(_GUARD_SEED_MATERIAL))
             worlds = [_c.Board(f) for f in fens]
 
             _risk_cache: dict[str, tuple[float, bool]] = {}
+
+            def _fill(ms):
+                """Count the moves not in the cache, in one batch (over the
+                FOW_GUARD_WORKERS processes when set). The material count nets the
+                piece m captures against the recapture (commit_risk.move_counts)."""
+                todo = list({m.uci(): m for m in ms if m.uci() not in _risk_cache}.values())
+                if not todo:
+                    return
+                for m, (kf, mf, _em, used) in zip(todo, commit_risk.counts(
+                        fens, worlds, todo, self.perspective, cp, king_only=king_only), strict=True):
+                    _risk_cache[m.uci()] = (1.0, True) if used == 0 else (
+                        kf / used, (not king_only) and (mf / used) >= mfrac)
 
             def _risk(m):
                 """(king_frac, material_unsafe) for m over the belief sample.
@@ -734,43 +745,8 @@ class EngineV2:
                 king capturable next ply; material_unsafe = m hangs >= cp by SEE in
                 >= mfrac worlds. Memoized — the king-safety scan below calls it
                 across many candidate moves."""
-                key = m.uci()
-                if key in _risk_cache:
-                    return _risk_cache[key]
-                kf = mf = used = 0
-                for w in worlds:
-                    if m not in w.pseudo_legal_moves and m not in w.legal_moves:
-                        continue
-                    used += 1
-                    # Value of the piece m CAPTURES in this world (0 if none). The
-                    # material check must NET this against the opponent's recapture:
-                    # Rxf2 winning a queen then losing the rook is +9-5, NOT a hang.
-                    # _max_opponent_material_gain only sees the recapture on the
-                    # post-move board, so without this credit it vetoes winning
-                    # captures (the engine declined Rxf2/Qxc2, games 56f30e52/57d77bdc).
-                    _victim = w.piece_at(m.to_square)
-                    _cap_val = _SEE_VAL[_victim.piece_type] if _victim else 0
-                    w2 = w.copy()
-                    try:
-                        w2.push(m)
-                    except Exception:
-                        pc = w2.piece_at(m.from_square)
-                        if pc is None:
-                            used -= 1
-                            continue
-                        w2.remove_piece_at(m.from_square)
-                        w2.set_piece_at(m.to_square, pc)
-                        w2.turn = not w2.turn
-                    if king_capture_imminent(w2, self.perspective) is not None:
-                        kf += 1
-                    elif (not king_only) and (
-                        _mmg(w2, self.perspective, cp) - _cap_val
-                    ) >= cp:
-                        mf += 1
-                r = (1.0, True) if used == 0 else (
-                    kf / used, (not king_only) and (mf / used) >= mfrac)
-                _risk_cache[key] = r
-                return r
+                _fill([m])
+                return _risk_cache[m.uci()]
 
             best_v = max(action_values.values())
             gap = float(os.environ.get("FOW_COMMIT_VALUE_GAP", "99"))
@@ -790,6 +766,7 @@ class EngineV2:
             # 99 = OFF (prior behavior, byte-identical for non-faithful callers).
             if kgap < 90.0:
                 cand = [m for m, v in action_values.items() if best_v - v <= kgap]
+                _fill(cand)
                 kr = {m: _risk(m)[0] for m in cand}
                 if kr:
                     min_kr = min(kr.values())
@@ -813,6 +790,7 @@ class EngineV2:
             mk, m_unsafe = _risk(move)
             if not (m_unsafe or mk >= kfrac):
                 return move  # safe — leave normal play untouched
+            _fill(action_values)
             safe = [(m, v) for m, v in action_values.items()
                     if not (lambda r: r[1] or r[0] >= kfrac)(_risk(m))]
             if safe:
@@ -853,8 +831,7 @@ class EngineV2:
         strategy weight; otherwise the highest-value safe move. If every move is
         catastrophic (cornered), nothing is changed."""
         try:
-            from .cfr.gt_cfr import _max_opponent_material_gain as _mmg, _SEE_VAL
-            from .cfr.leaf_eval import king_capture_imminent
+            from .cfr import commit_risk
             import chess as _c
             nmax = int(os.environ.get("FOW_HV_PRUNE_WORLDS", "1000"))
             n = min(self.enumerator.size, nmax)
@@ -884,42 +861,21 @@ class EngineV2:
             net_floor = float(os.environ.get("FOW_HV_PRUNE_NET_FLOOR", "0"))
             cache: dict[str, tuple[float, float, float]] = {}
 
+            def _fill(ms):
+                """Count the moves not in the cache, in one batch (over the
+                FOW_GUARD_WORKERS processes when set). em = expected centipawn
+                loss (severity), >= cp hangs only."""
+                todo = list({m.uci(): m for m in ms if m.uci() not in cache}.values())
+                if not todo:
+                    return
+                for m, (kf, mf, em, used) in zip(todo, commit_risk.counts(
+                        fens, worlds, todo, self.perspective, cp, net_floor=net_floor), strict=True):
+                    cache[m.uci()] = ((kf / used, mf / used, em / used) if used
+                                      else (1.0, 1.0, 1.0e4))
+
             def hv_risk(m):
-                key = m.uci()
-                if key in cache:
-                    return cache[key]
-                kf = mf = used = 0
-                em = 0.0  # expected centipawn loss (severity), >= cp hangs only
-                for w in worlds:
-                    if m not in w.pseudo_legal_moves and m not in w.legal_moves:
-                        continue
-                    used += 1
-                    victim = w.piece_at(m.to_square)
-                    cap_val = _SEE_VAL[victim.piece_type] if victim else 0
-                    w2 = w.copy()
-                    try:
-                        w2.push(m)
-                    except Exception:
-                        pc = w2.piece_at(m.from_square)
-                        if pc is None:
-                            used -= 1
-                            continue
-                        w2.remove_piece_at(m.from_square)
-                        w2.set_piece_at(m.to_square, pc)
-                        w2.turn = not w2.turn
-                    if king_capture_imminent(w2, self.perspective) is not None:
-                        kf += 1
-                    else:
-                        gross = _mmg(w2, self.perspective, cp)
-                        loss = gross - cap_val
-                        if loss >= cp or (
-                            net_floor > 0 and gross >= cp and loss >= net_floor
-                        ):
-                            mf += 1
-                            em += loss
-                r = (kf / used, mf / used, em / used) if used else (1.0, 1.0, 1.0e4)
-                cache[key] = r
-                return r
+                _fill([m])
+                return cache[m.uci()]
 
             def _resample(cands):
                 """Keep the mix: re-sample among cands by their strategy weight
@@ -945,6 +901,7 @@ class EngineV2:
             # are +EV (a 3% queen loss barely dents EV), so only a hard veto on
             # prob x severity catches them. Two measured signals (severity, |P|); one
             # base scalar (tau). Default OFF -> static path, byte-identical.
+            _fill(action_values)  # both paths below score every move
             _adaptive = (self._hv_prune_adaptive if self._hv_prune_adaptive is not None
                          else os.environ.get("FOW_HV_PRUNE_ADAPTIVE") == "1")
             if _adaptive:
