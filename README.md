@@ -63,6 +63,10 @@ result = play_game(
 print(result.winner, result.end_reason, result.plies)
 ```
 
+`result.to_pgn()` returns the game as PGN with `[Variant "Fog of War"]`. After
+`import fow_chess.pgn`, `chess.pgn.read_game` reads it back, including moves that
+leave a king attacked and the final king capture.
+
 Strength configurations are named profiles in
 `fow_chess.engine_profile.PROFILES`. The served engine is a named
 profile, so a bakeoff and production run identical configuration by
