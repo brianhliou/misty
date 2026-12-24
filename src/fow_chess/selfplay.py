@@ -107,6 +107,12 @@ class GameResult:
     truncated: bool
     final_clocks_ms: tuple[int | None, int | None] = (None, None)  # (white, black)
 
+    def to_pgn(self) -> str:
+        """The game as PGN with ``[Variant "Fog of War"]``; see ``fow_chess.pgn``."""
+        from .pgn import game_to_pgn  # local: pgn imports this module's types
+
+        return game_to_pgn(self)
+
 
 MoveAnalyzer = Callable[[chess.Board, chess.Move, chess.Color], None]
 
